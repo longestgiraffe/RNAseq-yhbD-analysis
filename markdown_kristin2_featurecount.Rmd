@@ -1,0 +1,2279 @@
+---
+title: "featurecount Differential expression analysis of deletion of yhbD"
+author: "Patrik Brück"
+date: "20/02/2026"
+output:
+  html_document:
+    df_print: paged
+  prettydoc::html_pretty:
+    theme: architect
+    highlight: github
+    math: katex
+    df_print: kable
+---
+```{r setup, include=FALSE}
+# ============================================================
+# SETUP: Load required libraries
+# ============================================================
+# Installation commands are commented out — uncomment and run
+# once if packages are not yet available in your R environment.
+
+# BiocManager packages (Bioconductor)
+# if (!requireNamespace("BiocManager", quietly = TRUE))
+#   install.packages("BiocManager")
+# BiocManager::install("biomaRt")
+
+
+#if (!requireNamespace("BiocManager", quietly = TRUE))
+#    install.packages("BiocManager")
+#BiocManager::install("ComplexHeatmap")
+
+# GitHub packages
+# if (!require(devtools)) install.packages("devtools")
+# devtools::install_github("gaospecial/ggVennDiagram")
+
+knitr::opts_chunk$set(echo = TRUE)
+
+# --- Bioconductor / DESeq2 ecosystem ---
+library(DESeq2)       # Differential expression analysis
+library(ashr)         # Adaptive shrinkage estimator (LFC shrinkage method)
+library(apeglm)       # Alternative LFC shrinkage method
+library(biomaRt)      # Annotation retrieval from Ensembl/other DBs
+library(rtracklayer)  # Import/export genomic annotation files (e.g. GFF/GTF)
+library(ontologyIndex)# Parsing ontology files (e.g. GO)
+library(GOSemSim)     # GO semantic similarity scoring
+library(ComplexHeatmap)
+
+# --- Data wrangling ---
+library(dplyr)
+library(tidyverse)
+library(tidyr)
+library(tibble)
+library(stringr)
+library(reshape2)   # Note: loaded twice in original — one instance removed
+library(magrittr)
+library(readr)
+library(readxl)
+library(DT)
+
+# --- Plotting ---
+library(ggplot2)
+library(ggrepel)      # Non-overlapping text labels in ggplot2
+library(ggrastr)      # Rasterize heavy ggplot layers (e.g. scatter points)
+library(ggpointdensity)
+library(ggVennDiagram)
+library(pheatmap)
+library(RColorBrewer)
+library(viridis)
+library(gridExtra)
+library(plotly)       # Interactive plots
+library(htmlwidgets)  # Saving interactive plots as HTML
+library(patchwork)
+
+# --- Misc / report formatting ---
+library(prettydoc)    # Clean Rmarkdown HTML themes
+library(forcats)      # Factor manipulation
+library(cluster)      # Clustering algorithms
+library(arsenal)      # Table comparison utilities
+library(shiny)        # (optional) interactive app components
+
+# ============================================================
+# GLOBAL COLOR / SHAPE SETTINGS
+# ============================================================
+col_wt    <- "#00635A"   # teal — WT
+col_del   <- "#B85C00"   # dark orange — ΔyhbD
+col_up    <- "firebrick" # upregulated
+col_down  <- "#2166AC"   # downregulated
+col_not   <- "#BEBEBE"   # not significant
+
+shape_van  <- 16   # filled circle — vancomycin
+shape_ctrl <- 17   # filled triangle — control
+```
+
+```{r settings, include=FALSE}
+# ============================================================
+# SETTINGS: Paths, thresholds, and file import
+# ============================================================
+
+# --- Working directory ---
+mydir <- "D:/nextcloud/Marburg/RNAseq/kristin vancomycin/featurecount"
+setwd(mydir)
+
+# --- Statistical thresholds ---
+# Log2 fold-change threshold for calling a gene differentially expressed
+lfc_thresh  <- 1
+
+# Adjusted p-value threshold (FDR, Benjamini-Hochberg by default in DESeq2)
+padj_thresh <- 0.1
+
+# Raw p-value threshold (used separately where noted)
+pval_thresh <- 0.1
+
+# Note: pvalth was a duplicate of pval_thresh — consolidated above
+
+# --- Import featureCounts output files ---
+# Expects .tabular files named as: {cell_type}_{condition}_{replicate}.tabular
+# e.g. wt_ctrl_1.tabular, del_vanc_2.tabular
+myfiles        <- list.files(path = mydir, pattern = ".tabular")
+myfiles_notab  <- sub(".tabular", "", myfiles)
+info           <- strsplit(myfiles_notab, "_", fixed = TRUE)
+# info[[i]] → [1] cell_type, [2] condition, [3] replicate
+
+# --- Genes of interest (for labeling / subsetting in plots) ---
+genes_of_interest <- c("yhbD", "yhbE", "yhbF")
+```
+
+## Creating a sample table
+```{r sampleTable, echo=FALSE, cols.print=8}
+# ============================================================
+# SAMPLE TABLE: Map file names to experimental metadata
+# ============================================================
+# Parses cell_type, condition, and replicate from filenames.
+# Reference levels are set explicitly:
+#   - cell_type: "wt" (wildtype is baseline)
+#   - condition: "ctrl" (untreated is baseline)
+# This ensures DESeq2 contrasts are computed relative to WT / control.
+
+setwd(mydir)
+
+sampleTable <- data.frame(
+  sampleNames = myfiles_notab,
+  fileName    = myfiles,
+  condition   = factor(sapply(info, "[[", 2)),
+  replicate   = factor(sapply(info, "[[", 3)),
+  cell_type   = factor(sapply(info, "[[", 1))
+)
+
+# Set reference levels for contrast direction
+sampleTable$cell_type <- relevel(factor(sampleTable$cell_type), ref = "wt")
+sampleTable$condition <- relevel(factor(sampleTable$condition), ref = "ctrl")
+
+sampleTable
+```
+
+
+
+```{r deseq, include=FALSE}
+# ============================================================
+# DESeq2: DATA IMPORT, COUNT MATRIX ASSEMBLY & MODEL FITTING
+# ============================================================
+library(data.table)
+
+setwd(mydir)
+
+# --- Load featureCounts output files ---
+# Accepts .tabular, .txt, or .tsv formats from Galaxy/featureCounts output
+files       <- list.files(mydir, pattern = "\\.tabular$|\\.txt$|\\.tsv$", full.names = TRUE)
+sampleNames <- sub("\\..*$", "", basename(files))
+
+# --- Parse each file and extract Geneid + count column ---
+# featureCounts output has metadata columns; we grab Geneid and the last count column
+lst <- lapply(seq_along(files), function(i) {
+  dt <- fread(files[i])
+  dt <- dt[, .(Geneid, count = get(names(dt)[2]))]  # column 2 = count in Galaxy tabular output
+  setnames(dt, "count", sampleNames[i])
+  dt
+})
+
+# --- Merge all samples into a single count matrix (wide format) ---
+merged <- Reduce(function(x, y) merge(x, y, by = "Geneid", all = TRUE), lst)
+
+# Replace any NAs introduced by merge with 0
+# (a gene absent in one sample = 0 counts, not missing data)
+for (j in 2:ncol(merged)) {
+  merged[is.na(merged[[j]]), (j) := 0L]
+}
+
+# --- Convert to integer matrix (required by DESeq2) ---
+countMat              <- as.matrix(merged[, -1])
+rownames(countMat)    <- merged$Geneid
+storage.mode(countMat) <- "integer"
+
+# ============================================================
+# DESeq2 MODEL: Interaction design
+# ============================================================
+# Design: ~ cell_type * condition
+# This expands to: ~ cell_type + condition + cell_type:condition
+#
+# Estimated coefficients:
+#   - Intercept                        : baseline (WT, ctrl)
+#   - cell_type_del_vs_wt              : DEL vs WT in ctrl (baseline genotype effect)
+#   - condition_vanc_vs_ctrl           : antibiotic effect in WT
+#   - cell_type_del.condition_vanc     : INTERACTION — does DEL respond differently to AB than WT?
+#
+# This single model supports all three comparisons (a, b, c).
+# Column order in countMat must match row order in sampleTable.
+dds <- DESeqDataSetFromMatrix(
+  countData = countMat,
+  colData   = sampleTable,
+  design    = ~ cell_type * condition
+)
+
+
+
+# --- Fit the model ---
+dds <- DESeq(dds)
+
+# Inspect available contrast names — used in downstream results() calls
+resultsNames(dds)
+```
+
+```{r sumResults, echo=FALSE}
+# ============================================================
+# EXTRACT DESeq2 RESULTS FOR EACH COMPARISON
+# ============================================================
+# All results use padj_thresh (FDR threshold defined in settings).
+# Shrunk LFC estimates (ashr) are stored alongside raw LFC for use
+# in visualizations — always prefer $shrink for plots, $log2FoldChange
+# for the statistical test output.
+#
+# Model coefficients available via resultsNames(dds):
+#   [1] Intercept
+#   [2] cell_type_ydel_vs_wt          → genotype effect in ctrl
+#   [3] condition_van_vs_ctrl          → antibiotic effect in WT
+#   [4] cell_typeydel.conditionvan     → INTERACTION (differential AB response in DEL vs WT)
+
+# --- (a) Antibiotic effect in WT (WT van vs WT ctrl) ---
+# Direct read of the condition main effect coefficient (reference = WT)
+res_wt        <- results(dds, name = "condition_van_vs_ctrl", alpha = padj_thresh)
+res_wt_shrink <- lfcShrink(dds, coef = "condition_van_vs_ctrl", type = "ashr")
+res_wt$shrink <- res_wt_shrink$log2FoldChange
+
+# --- (b) Antibiotic effect in DEL (DEL van vs DEL ctrl) ---
+# = main condition effect + interaction term
+# i.e. the AB effect in DEL = how WT responds + how differently DEL responds
+res_ydel        <- results(dds,
+                           contrast = list(c("condition_van_vs_ctrl",
+                                             "cell_typeydel.conditionvan")),
+                           alpha = padj_thresh)
+res_ydel_shrink <- lfcShrink(dds,
+                             contrast = list(c("condition_van_vs_ctrl",
+                                               "cell_typeydel.conditionvan")),
+                             type = "ashr")
+res_ydel$shrink <- res_ydel_shrink[rownames(res_ydel), "log2FoldChange"]
+
+# --- (baseline) Genotype effect in untreated condition (DEL ctrl vs WT ctrl) ---
+# Main effect of cell_type — baseline expression differences, no antibiotic
+res_ctrl        <- results(dds, name = "cell_type_ydel_vs_wt", alpha = padj_thresh)
+res_ctrl_shrink <- lfcShrink(dds, coef = "cell_type_ydel_vs_wt", type = "ashr")
+res_ctrl$shrink <- res_ctrl_shrink$log2FoldChange
+
+# --- (d) Genotype effect in treated condition (DEL van vs WT van) ---
+# = main genotype effect + interaction term
+# i.e. how much DEL and WT differ *when both are under antibiotic stress
+res_van        <- results(dds,
+                          contrast = list(c("cell_type_ydel_vs_wt",
+                                            "cell_typeydel.conditionvan")),
+                          alpha = padj_thresh)
+res_van_shrink <- lfcShrink(dds,
+                            contrast = list(c("cell_type_ydel_vs_wt",
+                                              "cell_typeydel.conditionvan")),
+                            type = "ashr")
+res_van$shrink  <- res_van_shrink[rownames(res_van),   "log2FoldChange"]
+
+# --- (c) Interaction term: differential antibiotic response DEL vs WT ---
+# This directly tests whether the AB-induced fold-change differs between genotypes.
+# A significant gene here = responds to antibiotic significantly differently in DEL than WT.
+# This is the core comparison for identifying the functional role of the deletion.
+res_interaction        <- results(dds, name = "cell_typeydel.conditionvan", alpha = padj_thresh)
+res_interaction_shrink <- lfcShrink(dds, coef = "cell_typeydel.conditionvan", type = "ashr")
+res_interaction$shrink <- res_interaction_shrink$log2FoldChange
+```
+
+
+```{r librarysize, echo=FALSE}
+
+### librarysize
+librarysize <- counts(dds)
+librarysize <- colSums(librarysize)
+librarysize
+
+```
+
+```{r prep_results, include=FALSE}
+# ============================================================
+# PREPARE RESULT DATA FRAMES FOR PLOTTING
+# ============================================================
+# Helper function: converts DESeq2 results to a tidy data frame and
+# annotates each gene with:
+#   - regulated : TRUE if padj < threshold
+#   - direction : "up" / "down" / "not" based on shrunk LFC
+#   - label     : NA placeholder, populated later for ggrepel annotations
+
+prep_res <- function(res, thresh = padj_thresh) {
+  as.data.frame(res) %>%
+    mutate(
+      regulated = !is.na(padj) & padj < thresh & abs(shrink) > lfc_thresh,  # ← add lfc filter
+      direction = case_when(
+        regulated & shrink > 0 ~ "up",
+        regulated & shrink < 0 ~ "down",
+        TRUE                   ~ "not"
+      ),
+      label = NA_character_
+    )
+}
+
+# Apply to all comparisons
+res_wt_df          <- prep_res(res_wt)
+res_ydel_df        <- prep_res(res_ydel)
+res_ctrl_df        <- prep_res(res_ctrl)
+res_van_df         <- prep_res(res_van)
+res_interaction_df <- prep_res(res_interaction)
+```
+
+```{r heatmap_qc, echo=FALSE, warning=FALSE}
+# ============================================================
+# QC: SAMPLE-TO-SAMPLE DISTANCE HEATMAP
+# ============================================================
+# Regularized log transformation of counts for visualization.
+# blind=FALSE: transformation is design-aware (recommended for QC after
+# confirming no sample swaps — use blind=TRUE for fully unsupervised QC).
+# rlog is appropriate for small sample sizes (n < ~20); use vst() for larger.
+
+rld <- rlog(dds, blind = FALSE)
+
+# Euclidean distance matrix between samples in rlog space
+sampleDists       <- dist(t(assay(rld)))
+sampleDistMatrix  <- as.matrix(sampleDists)
+
+rownames(sampleDistMatrix) <- colnames(rld)
+colnames(sampleDistMatrix) <- colnames(rld)
+
+# Plot — expected pattern: replicates cluster together,
+# conditions/genotypes separate. Outlier samples are visible here.
+pheatmap(sampleDistMatrix,
+         clustering_distance_rows = sampleDists,
+         clustering_distance_cols = sampleDists,
+         col  = colorRampPalette(rev(brewer.pal(9, "Blues")))(255),
+         main = "Sample-to-sample distances (rlog, QC)")
+```
+
+
+
+```{r pca, echo=FALSE, warning=FALSE}
+# ============================================================
+# QC: PCA PLOT
+# ============================================================
+# PCA on rlog-transformed counts using the top 500 most variable genes.
+# For B. subtilis (~4000 genes), this captures ~12% of genes.
+# Expected: replicates cluster tightly, conditions/genotypes separate along PC1 or PC2.
+# If replicates don't cluster → potential batch effect or sample swap.
+
+pcaData    <- plotPCA(rld,
+                      intgroup = c("condition", "cell_type", "replicate"),
+                      ntop     = 500,
+                      returnData = TRUE)
+percentVar <- round(100 * attr(pcaData, "percentVar"))
+
+pcaData$replicate <- factor(pcaData$replicate)
+
+# Note: if PC2 explains little variance, also inspect PC1 vs PC3 manually.
+ggplot(pcaData, aes(x     = PC1,
+                    y     = PC2,
+                    color = condition,
+                    shape = cell_type)) +
+  geom_point(size = 3.3) +
+  # Label replicate numbers to distinguish points without relying on alpha
+  geom_text(aes(label = replicate),
+            vjust = -0.8,
+            size  = 3,
+            show.legend = FALSE) +
+  xlab(paste0("PC1: ", percentVar[1], "% variance")) +
+  ylab(paste0("PC2: ", percentVar[2], "% variance")) +
+  scale_colour_viridis_d(option = "turbo") +
+  theme_bw(base_size = 14) +
+  ggtitle("PCA — rlog transformed counts (top 500 variable genes)")
+```
+
+
+
+```{r ma_plot, echo=FALSE, warning=FALSE}
+# ============================================================
+# MA PLOTS: Mean expression vs. shrunk log2 fold change
+# ============================================================
+# MA plots visualize the relationship between mean expression (x) and
+# fold change (y). Using shrunk LFC (ashr) avoids artificially extreme
+# fold changes for low-count genes.
+# Horizontal dashed lines mark LFC = 0 and the ±lfc_thresh cutoff.
+# Genes are colored by regulation direction (padj-based, from prep_res).
+
+plotMA_gg <- function(res_df, title = NULL, draw_lfc_thresh = TRUE) {
+  p <- ggplot(res_df, aes(x     = baseMean,
+                          y     = shrink,       # shrunk LFC, not raw log2FoldChange
+                          color = direction)) +
+    ggrastr::rasterise(geom_point(size = 0.8), dpi = 150) +
+    scale_color_manual(values = c(up   = "red",
+                                  not  = "darkgrey",
+                                  down = "blue")) +
+    geom_hline(yintercept = 0,           linetype = "dashed", color = "black") +
+    scale_x_log10() +
+    xlab("Mean of normalized counts") +
+    ylab("Shrunk log2 fold change") +
+    ggtitle(title) +
+    theme_bw(base_size = 14)
+
+  # Optionally draw LFC threshold lines defined in settings
+  if (draw_lfc_thresh) {
+    p <- p +
+      geom_hline(yintercept =  lfc_thresh, linetype = "dotted", color = "black") +
+      geom_hline(yintercept = -lfc_thresh, linetype = "dotted", color = "black")
+  }
+
+  # Add gene labels if the label column has any non-NA entries
+  if (any(!is.na(res_df$label))) {
+    p <- p + ggrepel::geom_label_repel(aes(label = label),
+                                       size         = 3,
+                                       max.overlaps = 20,
+                                       show.legend  = FALSE)
+  }
+  p
+}
+
+# --- Individual plots ---
+p1 <- plotMA_gg(res_wt_df,          title = "WT: antibiotic vs ctrl")
+p2 <- plotMA_gg(res_ydel_df,        title = "DEL: antibiotic vs ctrl")
+p3 <- plotMA_gg(res_ctrl_df,        title = "DEL vs WT: untreated")
+p4 <- plotMA_gg(res_van_df,         title = "DEL vs WT: antibiotic")
+p5 <- plotMA_gg(res_interaction_df, title = "Interaction: differential AB response (DEL vs WT)")
+
+p1; p2; p3; p4; p5
+
+# --- Combined overview (e.g. for supplementary figure) ---
+gridExtra::grid.arrange(p1, p2, p3, p4, p5, ncol = 2)
+```
+
+
+
+```{r sig_genes, echo=FALSE}
+# ============================================================
+# SIGNIFICANT GENE EXTRACTION
+# ============================================================
+# Filters DE genes per contrast using padj and shrunk LFC thresholds.
+# Thresholds default to global settings (padj_thresh, lfc_thresh).
+# Returns a list with up/down/all subsets and counts.
+
+get_sig_genes <- function(res_df, contrast_name,
+                          lfc_t  = lfc_thresh,
+                          padj_t = padj_thresh) {
+
+  res_df <- res_df %>% rownames_to_column("gene")
+
+  SigGenesUP <- res_df %>%
+    filter(!is.na(padj) & padj < padj_t & shrink > lfc_t) %>%
+    arrange(desc(shrink)) %>%
+    mutate(contrast = contrast_name, direction = "up")
+
+  SigGenesDOWN <- res_df %>%
+    filter(!is.na(padj) & padj < padj_t & shrink < -lfc_t) %>%
+    arrange(shrink) %>%
+    mutate(contrast = contrast_name, direction = "down")
+
+  SigGenesAll <- bind_rows(SigGenesUP, SigGenesDOWN)
+
+  list(up     = SigGenesUP,
+       down   = SigGenesDOWN,
+       all    = SigGenesAll,
+       n_up   = nrow(SigGenesUP),
+       n_down = nrow(SigGenesDOWN))
+}
+
+# Apply to all contrasts
+sig_wt       <- get_sig_genes(res_wt_df,          "WT_Van_vs_Ctrl")
+sig_ydel     <- get_sig_genes(res_ydel_df,        "DEL_Van_vs_Ctrl")
+sig_ctrl     <- get_sig_genes(res_ctrl_df,        "DEL_vs_WT_Ctrl")
+sig_van      <- get_sig_genes(res_van_df,         "DEL_vs_WT_Van")
+sig_interact <- get_sig_genes(res_interaction_df, "Interaction")
+
+# Summary: number of up/down genes per contrast
+all_sig_genes <- bind_rows(sig_wt$all, sig_ydel$all,
+                            sig_ctrl$all, sig_van$all,
+                            sig_interact$all)
+
+all_sig_genes %>%
+  group_by(contrast, direction) %>%
+  summarise(n_genes = n(), .groups = "drop") %>%
+  pivot_wider(names_from = direction, values_from = n_genes)
+# → This table gives you a quick overview of DE gene counts per contrast.
+# → If interaction has very few hits, consider whether lfc_thresh is too strict.
+```
+```{r genes_of_interest, echo=FALSE}
+# ============================================================
+# GENES OF INTEREST: Cross-contrast summary
+# ============================================================
+
+
+genes_of_interest <- c("yhbD", "yhbE", "yhbF")
+
+subset_all <- bind_rows(
+  sig_wt$all,
+  sig_ydel$all,
+  sig_ctrl$all,
+  sig_van$all,
+  sig_interact$all
+) %>%
+  filter(gene %in% genes_of_interest) %>%
+  dplyr::select(contrast, gene, shrink, padj, direction) %>%
+  arrange(gene, contrast)
+
+subset_all
+# → If a GOI is absent from a contrast it was not significant under current thresholds.
+# → Check master_all table below for its raw stats regardless of significance.
+```
+```{r master_table, echo=FALSE}
+# ============================================================
+# MASTER RESULTS TABLE: All genes, all contrasts
+# ============================================================
+# Built from original DESeq2 result objects (not filtered).
+# Includes shrunk LFC column added in sumResults chunk.
+# Useful for export, supplementary tables, and flexible downstream filtering.
+
+build_master <- function(res_obj, contrast_name) {
+  as.data.frame(res_obj) %>%
+    rownames_to_column("gene") %>%
+    mutate(contrast = contrast_name) %>%
+    dplyr::select(contrast, gene, baseMean,
+                  log2FoldChange, shrink, lfcSE,
+                  stat, pvalue, padj)
+}
+
+master_all <- bind_rows(
+  build_master(res_wt,          "WT_Van_vs_Ctrl"),
+  build_master(res_ydel,        "DEL_Van_vs_Ctrl"),
+  build_master(res_ctrl,        "DEL_vs_WT_Ctrl"),
+  build_master(res_van,         "DEL_vs_WT_Van"),
+  build_master(res_interaction, "Interaction")
+) %>% arrange(contrast, padj)
+
+# Interactive table for exploration
+datatable(
+  master_all,
+  filter     = "top",
+  extensions = c("Buttons", "Scroller"),
+  options    = list(
+    dom        = "Bfrtip",
+    buttons    = c("copy", "csv", "excel"),
+    pageLength = 50,
+    scrollX    = TRUE,
+    scrollY    = 600,
+    scroller   = TRUE
+  )
+)
+
+# Export full results
+write.csv(master_all, "DESeq2_master_all_contrasts.csv", row.names = FALSE)
+```
+```{r plotcounts_main, echo=FALSE, warning=FALSE, fig.width=10, fig.height=7}
+# ============================================================
+# FIGURE: Normalized counts for genes of interest
+# ============================================================
+
+library(patchwork)
+
+plot_counts_gg <- function(dds, gene) {
+  d <- plotCounts(dds, gene = gene,
+                  intgroup   = c("cell_type", "condition", "replicate"),
+                  returnData = TRUE) %>%
+    mutate(
+      condition = factor(condition, levels = c("ctrl", "van")),
+      cell_type = factor(cell_type, levels = c("wt", "ydel"))
+    )
+
+  ggplot(d, aes(x     = condition,
+                y     = count,
+                color = cell_type,
+                shape = replicate)) +
+    stat_summary(fun      = mean,
+                 geom     = "line",
+                 aes(group = cell_type),
+                 linewidth = 0.7,
+                 alpha     = 0.5,
+                 position  = position_dodge(width = 0.3)) +
+    geom_point(size     = 3,
+               alpha    = 0.9,
+               position = position_dodge(width = 0.3)) +
+    scale_color_manual(
+      values = c(wt   = col_wt,    # teal
+                 ydel = col_del),  # dark orange
+      labels = c(wt   = "WT",
+                 ydel = "\u0394yhbD")
+    ) +
+    scale_shape_manual(
+      values = c("r1" = 16, "r2" = 17, "r3" = 15),
+      labels = c("r1" = "Replicate 1",
+                 "r2" = "Replicate 2",
+                 "r3" = "Replicate 3")
+    ) +
+    scale_x_discrete(labels = c(ctrl = "Control", van = "Vancomycin")) +
+    scale_y_continuous(
+      trans  = "log1p",
+      breaks = c(0, 10, 100, 1000, 10000),
+      labels = c("0", "10", "100", "1000", "10000"),
+      expand = expansion(mult = c(0.05, 0.15))
+    ) +
+    labs(
+      title = bquote(italic(.(gene))),
+      x     = NULL,
+      y     = "Normalized counts (log scale)",
+      color = "Genotype",
+      shape = "Replicate"
+    ) +
+    theme_bw(base_size = 12) +
+    theme(
+      panel.grid.minor   = element_blank(),
+      panel.grid.major.x = element_blank(),
+      legend.position    = "bottom",
+      plot.title         = element_text(hjust = 0.5)
+    )
+}
+
+count_plots <- lapply(genes_of_interest, plot_counts_gg, dds = dds)
+
+wrap_plots(count_plots, ncol = 2) +
+  guide_area() +
+  plot_layout(ncol   = 2,
+              guides = "collect") +
+  plot_annotation(
+    tag_levels = "A",
+    caption    = paste0("Normalized counts from DESeq2. Points show individual replicates ",
+                        "(shape), line connects group means. Note single outlier replicate ",
+                        "in antibiotic condition.")
+  ) &
+  theme(plot.tag         = element_text(face = "bold", size = 14),
+        legend.position  = "bottom",
+        legend.box       = "vertical",
+        legend.spacing.y = unit(2, "mm"))
+```
+
+
+
+
+```{r response_classes, echo=FALSE}
+# ============================================================
+# RESPONSE CLASSIFICATION: WT-specific, DEL-specific, shared
+# ============================================================
+# Classifies each gene by its antibiotic response pattern:
+#   WT_specific        : significant in WT only
+#   Mutant_specific    : significant in DEL only
+#   Both_same_direction: significant in both, same direction
+#   Opposite_direction : significant in both, opposite direction
+#   none               : not significant in either
+#
+# Uses padj threshold from global settings.
+
+
+wt_sig <- !is.na(res_wt$padj) &
+           res_wt$padj < padj_thresh &
+           abs(res_wt$shrink) > lfc_thresh
+
+ydel_sig <- !is.na(res_ydel$padj) &
+             res_ydel$padj < padj_thresh &
+             abs(res_ydel$shrink) > lfc_thresh
+
+wt_dir   <- sign(res_wt$shrink)
+ydel_dir <- sign(res_ydel$shrink)
+
+response_class <- case_when(
+  wt_sig  & !ydel_sig                        ~ "WT_specific",
+  !wt_sig & ydel_sig                         ~ "Mutant_specific",
+  wt_sig  & ydel_sig & wt_dir == ydel_dir    ~ "Both_same_direction",
+  wt_sig  & ydel_sig & wt_dir != ydel_dir    ~ "Opposite_direction",
+  TRUE                                        ~ "none"
+)
+
+response_table <- data.frame(
+  gene       = rownames(res_wt),
+  WT_log2FC  = res_wt$shrink,
+  WT_padj    = res_wt$padj,
+  DEL_log2FC = res_ydel$shrink,
+  DEL_padj   = res_ydel$padj,
+  class      = response_class,
+  stringsAsFactors = FALSE
+)
+
+# Quick overview of class counts
+table(response_table$class)
+```
+```{r annotation, echo=FALSE}
+# ============================================================
+# ANNOTATION: GFF3 + SubtiWiki
+# ============================================================
+# Built once here and reused in all downstream chunks.
+# GFF provides locus_tag → gene_name + product.
+# SubtiWiki provides gene_name → protein name + GO terms.
+# Join key: locus_tag (DESeq2 rownames) → gene_name → SubtiWiki alias.
+
+setwd(mydir)
+
+# --- GFF: locus_tag to gene name and product ---
+gff    <- rtracklayer::import("bsub.gff3")
+gff_df <- as.data.frame(gff)
+
+gene_info <- gff_df %>%
+  filter(type == "gene") %>%
+  dplyr::select(gene = locus_tag, gene_name = Name) %>%
+  left_join(
+    gff_df %>%
+      filter(type == "CDS") %>%
+      dplyr::select(gene = locus_tag, product),
+    by = "gene"
+  ) %>%
+  distinct(gene, .keep_all = TRUE)
+
+# --- SubtiWiki: gene name/alias to protein name and GO terms ---
+subtiwiki <- read_excel("SubtiWiki_all_genes.xlsx", sheet = 1)
+
+subtiwiki_long <- subtiwiki %>%
+  dplyr::select(
+    gene_name    = `Gene names`,
+    protein_name = `Protein names`,
+    go_bp        = `Gene ontology (biological process)`,
+    go_mf        = `Gene ontology (molecular function)`,
+    go_cc        = `Gene ontology (cellular component)`
+  ) %>%
+  mutate(gene_name_list = str_split(gene_name, " ")) %>%
+  unnest(gene_name_list) %>%
+  rename(gene_alias = gene_name_list)
+
+# --- Build full annotation reference ---
+gene_anno <- gene_info %>%
+  left_join(subtiwiki_long, by = c("gene_name" = "gene_alias")) %>%
+  mutate(across(c(protein_name, go_bp, go_mf, go_cc),
+                ~ ifelse(is.na(.), "unknown", .))) %>%
+  group_by(gene) %>%
+  slice_head(n = 1) %>%
+  ungroup()
+
+# --- Annotate response table ---
+response_anno <- response_table %>%
+  left_join(gene_anno, by = "gene")
+
+head(response_anno)
+```
+```{r quadrant_plot, echo=FALSE, warning=FALSE}
+# ============================================================
+# QUADRANT SCATTER PLOT: WT vs DEL antibiotic response
+# ============================================================
+# Each point = one gene. Axes = shrunk LFC for antibiotic effect.
+# Color = response class (significance-based).
+# Dashed lines at LFC = 0; dotted lines at ±lfc_thresh.
+# Genes of interest labeled with ggrepel.
+
+ggplot(response_anno,
+       aes(x     = WT_log2FC,
+           y     = DEL_log2FC,
+           color = class)) +
+  ggrastr::rasterise(
+    geom_point(data = ~ filter(., class == "none"),
+               alpha = 0.3, size = 0.8),
+    dpi = 150) +
+  geom_point(data  = ~ filter(., class != "none"),
+             alpha = 0.7, size = 1.2) +
+  geom_vline(xintercept = 0,           linetype = "dashed",  color = "black") +
+  geom_hline(yintercept = 0,           linetype = "dashed",  color = "black") +
+  geom_vline(xintercept = c(-lfc_thresh, lfc_thresh),
+             linetype = "dotted", color = "grey40") +
+  geom_hline(yintercept = c(-lfc_thresh, lfc_thresh),
+             linetype = "dotted", color = "grey40") +
+  ggrepel::geom_label_repel(
+    data         = ~ filter(., gene_name %in% genes_of_interest),
+    aes(label    = gene_name),
+    size         = 3,
+    box.padding  = 0.5,
+    show.legend  = FALSE
+  ) +
+  scale_color_manual(values = c(
+    WT_specific         = "steelblue",
+    Mutant_specific     = "firebrick",
+    Both_same_direction = "darkgreen",
+    Opposite_direction  = "purple",
+    none                = "grey80"
+  )) +
+  coord_equal() +
+  labs(
+    x     = "WT log2FC (antibiotic vs ctrl)",
+    y     = "DEL log2FC (antibiotic vs ctrl)",
+    color = "Response class",
+    title = "Antibiotic response: WT vs deletion strain"
+  ) +
+  theme_bw(base_size = 14)
+```
+
+```{r interaction_mastertable, echo=FALSE}
+
+# ============================================================
+# Add interaction significance flag to response_anno
+# ============================================================
+# Flags genes where the DEL strain responds SIGNIFICANTLY differently
+# to antibiotic than WT — the core result of the interaction term.
+
+response_anno <- response_anno %>%
+  left_join(
+    data.frame(
+      gene             = rownames(res_interaction),
+      interaction_log2FC = res_interaction$shrink,
+      interaction_padj   = res_interaction$padj
+    ),
+    by = "gene"
+  ) %>%
+  mutate(
+    interaction_sig = !is.na(interaction_padj) & interaction_padj < padj_thresh
+  ) %>%
+  arrange(interaction_padj)
+
+# Interactive table
+datatable(
+  response_anno,
+  filter     = "top",
+  extensions = c("Buttons", "Scroller"),
+  options    = list(
+    dom        = "Bfrtip",
+    buttons    = c("copy", "csv", "excel"),
+    pageLength = 50,
+    scrollX    = TRUE,
+    scrollY    = 600,
+    scroller   = TRUE
+  )
+)
+
+write.csv(response_anno, "Master_interaction_table.csv", row.names = FALSE)
+```
+
+
+```{r response_scatter, echo=FALSE, warning=FALSE}
+# ============================================================
+# SCATTER PLOTS: WT vs DEL antibiotic response
+# ============================================================
+# Axes use shrunk LFC (ashr) for both WT and DEL.
+# Identity line (y = x): genes on this line respond equally in both strains.
+# Deviations from identity = differential response between genotypes.
+
+
+
+# --- Plot 2: Interaction significance overlay ---
+# Red = significant interaction term (padj < padj_thresh).
+# These genes respond DIFFERENTLY to antibiotic in DEL vs WT.
+# Grey = not significant — similar response in both strains.
+ggplot(response_anno,
+       aes(x = WT_log2FC, y = DEL_log2FC)) +
+  ggrastr::rasterise(
+    geom_point(data  = ~ filter(., !interaction_sig),
+               color = "grey80", alpha = 0.4, size = 0.8),
+    dpi = 150) +
+  geom_point(data  = ~ filter(., interaction_sig),
+             color = "firebrick", alpha = 0.8, size = 1.2) +
+  ggrepel::geom_label_repel(
+    data        = ~ filter(., interaction_sig & gene_name %in% genes_of_interest),
+    aes(label   = gene_name),
+    size        = 3,
+    box.padding = 0.5,
+    show.legend = FALSE
+  ) +
+  geom_vline(xintercept = 0, linetype = "dashed") +
+  geom_hline(yintercept = 0, linetype = "dashed") +
+  geom_abline(slope = 1, intercept = 0,
+              linetype = "dotted", color = "grey40") +
+  coord_equal() +
+  labs(
+    x     = "WT log2FC (antibiotic vs ctrl)",
+    y     = "DEL log2FC (antibiotic vs ctrl)",
+    color = "Interaction significant",
+    title = "Differential antibiotic response (interaction term)"
+  ) +
+  theme_bw(base_size = 14) +
+  annotate("text",
+           x = -Inf, y = Inf,
+           hjust = -0.1, vjust = 1.5,
+           size  = 3.5, color = "firebrick",
+           label = paste0("n = ", sum(response_anno$interaction_sig, na.rm = TRUE),
+                          " interaction-significant genes"))
+```
+
+
+
+
+```{r figure_volcano, echo=FALSE, warning=FALSE, fig.width=12, fig.height=6}
+# ============================================================
+# FIGURE: Volcano plots — DEL vs WT genotype effect
+# ============================================================
+# Panel A: untreated condition (res_ctrl_df)
+# Panel B: antibiotic condition (res_van_df)
+#
+# Features:
+#   - Capped y-axis: extreme values shown as triangles (▲)
+#   - GOI always labeled regardless of significance
+#   - Top n genes labeled by padj or absLFC
+#   - Grey non-significant points included
+
+plot_volcano <- function(res_df, title = NULL,
+                         p_cut    = padj_thresh,
+                         label_n  = 15,
+                         label_by = c("padj", "absLFC"),
+                         y_cap    = 20) {
+  
+  label_by <- match.arg(label_by)
+  
+  # Join gene_name and prep plot columns
+  df <- res_df %>%
+    rownames_to_column("gene") %>%
+    left_join(gene_anno %>% dplyr::select(gene, gene_name), by = "gene") %>%
+    mutate(
+      padj_plot    = ifelse(is.na(padj), NA, pmax(padj, 1e-300)),
+      neglog10padj = -log10(padj_plot),
+      capped       = !is.na(neglog10padj) & neglog10padj > y_cap,
+      y_plot       = ifelse(is.na(neglog10padj), NA, pmin(neglog10padj, y_cap)),
+      abs_shrink   = abs(shrink)
+    )
+  
+  # Top n significant genes for auto-labeling
+  lab_df <- df %>% filter(!is.na(padj) & padj < p_cut)
+  if (nrow(lab_df) > 0) {
+    lab_df <- if (label_by == "padj") {
+      lab_df %>% arrange(padj) %>% head(label_n)
+    } else {
+      lab_df %>% arrange(desc(abs_shrink)) %>% head(label_n)
+    }
+  }
+  
+  # GOI: always label, use gene_name, regardless of significance
+  goi_df <- df %>%
+    filter(gene %in% genes_of_interest | gene_name %in% genes_of_interest)
+  
+  # Combine auto-labels + GOI, deduplicate
+  label_df <- bind_rows(lab_df, goi_df) %>%
+    distinct(gene, .keep_all = TRUE) %>%
+    mutate(is_goi = gene %in% genes_of_interest | gene_name %in% genes_of_interest)
+  
+  n_up   <- sum(df$direction == "up",   na.rm = TRUE)
+  n_down <- sum(df$direction == "down", na.rm = TRUE)
+  
+  ggplot(df, aes(x = shrink, y = y_plot, color = direction)) +
+    # Non-capped points — rasterized for file size
+    ggrastr::rasterise(
+      geom_point(data = ~ filter(., !capped), size = 1.2, alpha = 0.6),
+      dpi = 300) +
+    # Capped points — triangles, never rasterized
+    geom_point(data  = ~ filter(., capped),
+               shape = 17, size = 2.2) +
+    scale_color_manual(
+      values = c(up  = "firebrick",
+                 not = "#BEBEBE",
+                 down = "#2166AC"),
+      labels = c(up   = paste0("Up (n = ",   n_up,   ")"),
+                 down = paste0("Down (n = ", n_down, ")"),
+                 not  = "Not significant"),
+      name = NULL
+    ) +
+    # Threshold lines
+    geom_vline(xintercept = 0,
+               linetype = "solid",  linewidth = 0.3, color = "grey40") +
+    geom_vline(xintercept = c(-lfc_thresh, lfc_thresh),
+               linetype = "dashed", linewidth = 0.4, color = "black") +
+    geom_hline(yintercept = -log10(p_cut),
+               linetype = "dashed", linewidth = 0.4, color = "black") +
+    # Auto-labels (text, lighter)
+    ggrepel::geom_text_repel(
+      data               = ~ filter(label_df, !is_goi),
+      aes(label          = gene_name),
+      size               = 2.8,
+      fontface           = "italic",
+      color              = "grey30",
+      max.overlaps       = Inf,
+      box.padding        = 0.5,
+      point.padding      = 0.4,
+      force              = 2,
+      force_pull         = 0.2,
+      min.segment.length = 0,
+      segment.alpha      = 0.4,
+      seed               = 123,
+      show.legend        = FALSE
+    ) +
+    # GOI labels (bold, black — always on top)
+    ggrepel::geom_text_repel(
+      data               = ~ filter(label_df, is_goi),
+      aes(label          = gene_name),
+      size               = 3.2,
+      fontface           = "bold.italic",
+      color              = "black",
+      max.overlaps       = Inf,
+      box.padding        = 0.7,
+      point.padding      = 0.6,
+      force              = 3,
+      min.segment.length = 0,
+      segment.alpha      = 0.6,
+      seed               = 123,
+      show.legend        = FALSE
+    ) +
+    coord_cartesian(ylim = c(0, y_cap)) +
+    scale_y_continuous(expand = expansion(mult = c(0.01, 0.05))) +
+    labs(
+      x     = "Shrunk log2FC (DEL vs WT)",
+      y     = expression(-log[10](p[adj]) ~ "(capped)"),
+      title = title
+    ) +
+    theme_bw(base_size = 12) +
+    theme(
+      legend.position  = "bottom",
+      legend.text      = element_text(size = 8),
+      panel.grid.minor = element_blank()
+    ) +
+    guides(color = guide_legend(
+      override.aes = list(size = 3, alpha = 1)
+    ))
+}
+
+# --- Generate panels ---
+pA <- plot_volcano(res_ctrl_df, title = "DEL vs WT — untreated")
+pB <- plot_volcano(res_van_df,  title = "DEL vs WT — antibiotic")
+
+# --- Combine with patchwork ---
+library(patchwork)
+(pA | pB) +
+  plot_annotation(tag_levels = "A") &
+  theme(plot.tag = element_text(face = "bold", size = 14))
+
+
+```
+
+```{r figure_volcano2, echo=FALSE, warning=FALSE, fig.width=12, fig.height=6}
+# ============================================================
+# FIGURE: Volcano plots — DEL vs WT genotype effect, careful -> not shrunk
+# ============================================================
+
+plot_volcano <- function(res_df, title = NULL,
+                         p_cut          = padj_thresh,
+                         label_n        = 15,
+                         label_by       = c("padj", "absLFC"),
+                         y_cap          = 20,
+                         use_shrink     = TRUE,
+                         show_lfc_lines = TRUE) {
+  
+  label_by <- match.arg(label_by)
+  
+  df <- res_df %>%
+    rownames_to_column("gene") %>%
+    left_join(gene_anno %>% dplyr::select(gene, gene_name), by = "gene") %>%
+    mutate(
+      lfc_plot     = if (use_shrink) shrink else log2FoldChange,
+      padj_plot    = ifelse(is.na(padj), NA, pmax(padj, 1e-300)),
+      neglog10padj = -log10(padj_plot),
+      capped       = !is.na(neglog10padj) & is.finite(neglog10padj) & neglog10padj > y_cap,
+      y_plot       = ifelse(is.na(neglog10padj) | !is.finite(neglog10padj),
+                            NA, pmin(neglog10padj, y_cap)),
+      abs_lfc      = abs(lfc_plot)
+    )
+  
+  lab_df <- df %>% filter(!is.na(padj) & padj < p_cut)
+  if (nrow(lab_df) > 0) {
+    lab_df <- if (label_by == "padj") {
+      lab_df %>% arrange(padj) %>% head(label_n)
+    } else {
+      lab_df %>% arrange(desc(abs_lfc)) %>% head(label_n)
+    }
+  }
+  
+  goi_df <- df %>%
+    filter(gene %in% genes_of_interest | gene_name %in% genes_of_interest)
+  
+  label_df <- bind_rows(lab_df, goi_df) %>%
+    distinct(gene, .keep_all = TRUE) %>%
+    mutate(is_goi = gene %in% genes_of_interest | gene_name %in% genes_of_interest)
+  
+  n_up   <- sum(df$direction == "up",   na.rm = TRUE)
+  n_down <- sum(df$direction == "down", na.rm = TRUE)
+  
+  x_label <- if (use_shrink) "Shrunk log2FC" else "log2FC (DEL vs WT)"
+  
+  p <- ggplot(df, aes(x = lfc_plot, y = y_plot, color = direction)) +
+    ggrastr::rasterise(
+      geom_point(data = ~ filter(., !capped), size = 1.2, alpha = 0.6),
+      dpi = 300) +
+    geom_point(data  = ~ filter(., capped),
+               shape = 17, size = 2.2) +
+    scale_color_manual(
+      values = c(up   = "firebrick",
+                 not  = "#BEBEBE",
+                 down = "#2166AC"),
+      labels = c(up   = paste0("Up (n = ",   n_up,   ")"),
+                 down = paste0("Down (n = ", n_down, ")"),
+                 not  = "Not significant"),
+      name = NULL
+    ) +
+    geom_vline(xintercept = 0,
+               linetype = "solid", linewidth = 0.3, color = "grey40") +
+    geom_hline(yintercept = -log10(p_cut),
+               linetype = "dashed", linewidth = 0.4, color = "black") +
+    ggrepel::geom_text_repel(
+      data               = ~ filter(label_df, !is_goi),
+      aes(label          = gene_name),
+      size               = 2.8,
+      fontface           = "italic",
+      color              = "grey30",
+      max.overlaps       = Inf,
+      box.padding        = 0.5,
+      point.padding      = 0.4,
+      force              = 2,
+      force_pull         = 0.2,
+      min.segment.length = 0,
+      segment.alpha      = 0.4,
+      seed               = 123,
+      show.legend        = FALSE
+    ) +
+    ggrepel::geom_text_repel(
+      data               = ~ filter(label_df, is_goi),
+      aes(label          = gene_name),
+      size               = 3.2,
+      fontface           = "bold.italic",
+      color              = "black",
+      max.overlaps       = Inf,
+      box.padding        = 0.7,
+      point.padding      = 0.6,
+      force              = 3,
+      min.segment.length = 0,
+      segment.alpha      = 0.6,
+      seed               = 123,
+      show.legend        = FALSE
+    ) +
+    coord_cartesian(ylim = c(0, y_cap)) +
+    scale_y_continuous(expand = expansion(mult = c(0.01, 0.05))) +
+    labs(
+      x     = x_label,
+      y     = expression(-log[10](p[adj]) ~ "(capped)"),
+      title = title
+    ) +
+    theme_bw(base_size = 12) +
+    theme(
+      legend.position  = "bottom",
+      legend.text      = element_text(size = 8),
+      panel.grid.minor = element_blank()
+    ) +
+    guides(color = guide_legend(
+      override.aes = list(size = 3, alpha = 1)
+    ))
+  
+  # Optionally add LFC threshold lines
+  if (show_lfc_lines) {
+    p <- p + geom_vline(xintercept = c(-lfc_thresh, lfc_thresh),
+                        linetype = "dashed", linewidth = 0.4, color = "black")
+  }
+  
+  p
+}
+
+# use_shrink = FALSE: raw LFC used because ashr collapses DEL vs WT
+# to near-zero due to minimal baseline differences between strains.
+# show_lfc_lines = FALSE: only 3-4 significant genes, threshold lines add noise.
+pA <- plot_volcano(res_ctrl_df,
+                   title          = "DEL vs WT — untreated",
+                   use_shrink     = FALSE,
+                   show_lfc_lines = FALSE)
+
+pB <- plot_volcano(res_van_df,
+                   title          = "DEL vs WT — antibiotic",
+                   use_shrink     = FALSE,
+                   show_lfc_lines = FALSE)
+
+library(patchwork)
+(pA | pB) +
+  plot_annotation(tag_levels = "A") &
+  theme(plot.tag = element_text(face = "bold", size = 14))
+```
+
+
+```{r figure_volcano, echo=FALSE, warning=FALSE, fig.width=6, fig.height=6}
+# ============================================================
+# FIGURE PANEL A+B: Volcano plots — DEL vs WT untreated + vancomycin
+# ============================================================
+
+plot_volcano <- function(res_df, title = NULL,
+                         p_cut          = padj_thresh,
+                         label_n        = 0,
+                         label_by       = c("padj", "absLFC"),
+                         y_cap          = 4,
+                         xlim           = NULL,
+                         xlab           = expression(paste(Delta, italic("yhbD"), " log2FC (shrunk)")),
+                         show_lfc_lines = TRUE) {
+
+  label_by <- match.arg(label_by)
+
+  df <- res_df %>%
+    rownames_to_column("gene") %>%
+    mutate(
+      padj_plot    = ifelse(is.na(padj), NA, pmax(padj, 1e-300)),
+      neglog10padj = -log10(padj_plot),
+      capped       = !is.na(neglog10padj) & is.finite(neglog10padj) & neglog10padj > y_cap,
+      y_plot       = ifelse(is.na(neglog10padj) | !is.finite(neglog10padj),
+                            NA, pmin(neglog10padj, y_cap)),
+      abs_shrink   = abs(shrink)
+    )
+
+  lab_df <- if (label_n > 0) {
+    sig_df <- df %>% filter(!is.na(padj) & padj < p_cut)
+    top_up   <- sig_df %>% filter(direction == "up") %>%
+      arrange(padj) %>% head(label_n)
+    top_down <- sig_df %>% filter(direction == "down") %>%
+      arrange(padj) %>% head(label_n)
+    bind_rows(top_up, top_down)
+  } else {
+    df[0, ]
+  }
+
+  goi_df <- df %>% filter(gene %in% genes_of_interest)
+
+  label_df <- bind_rows(lab_df, goi_df) %>%
+    distinct(gene, .keep_all = TRUE) %>%
+    mutate(is_goi = gene %in% genes_of_interest)
+
+  n_up   <- sum(df$direction == "up",   na.rm = TRUE)
+  n_down <- sum(df$direction == "down", na.rm = TRUE)
+
+  present <- c(
+    if (n_up   > 0) "up",
+    if (n_down > 0) "down",
+    "not"
+  )
+
+  color_values <- c(up   = col_up,
+                    down = col_down,
+                    not  = col_not)
+
+  color_labels <- c(
+    up   = paste0("Up (n = ",   n_up,   ")"),
+    down = paste0("Down (n = ", n_down, ")"),
+    not  = "n.s."
+  )
+
+  p <- ggplot(df, aes(x = shrink, y = y_plot, color = direction)) +
+    ggrastr::rasterise(
+      geom_point(data        = ~ filter(., direction == "not" & !capped),
+                 size        = 0.5,
+                 alpha       = 0.25,
+                 show.legend = TRUE),
+      dpi = 300) +
+    geom_point(data  = ~ filter(., direction != "not" & !capped),
+               size  = 1.8,
+               alpha = 0.9) +
+    geom_point(data        = ~ filter(., capped),
+               shape       = 17,
+               size        = 2.0,
+               show.legend = FALSE) +
+    scale_color_manual(
+      values = color_values[present],
+      labels = color_labels[present],
+      breaks = present,
+      name   = NULL
+    ) +
+    geom_vline(xintercept = 0,
+               linetype   = "solid",
+               linewidth  = 0.3,
+               color      = "grey50") +
+    geom_hline(yintercept = -log10(p_cut),
+               linetype   = "dashed",
+               linewidth  = 0.4,
+               color      = "black") +
+    ggrepel::geom_text_repel(
+      data     = label_df %>% filter(!is_goi),
+      aes(x     = shrink,
+          y     = y_plot,
+          label = gene),
+      size               = 2.8,
+      fontface           = "italic",
+      color              = "grey30",
+      max.overlaps       = Inf,
+      box.padding        = 0.5,
+      point.padding      = 0.4,
+      force              = 2,
+      force_pull         = 0.2,
+      min.segment.length = 0,
+      segment.alpha      = 0.4,
+      seed               = 123,
+      show.legend        = FALSE
+    ) +
+    ggrepel::geom_label_repel(
+      data          = label_df %>% filter(is_goi),
+      aes(x         = shrink,
+          y         = y_plot,
+          label     = gene),
+      size          = 3.5,
+      fontface      = "bold.italic",
+      color         = "black",
+      fill          = alpha("white", 0.8),
+      label.size    = 0,
+      label.padding = unit(0.15, "lines"),
+      max.overlaps  = Inf,
+      box.padding   = 0.7,
+      point.padding = 0.6,
+      force         = 3,
+      min.segment.length = 0,
+      segment.color = "grey40",
+      segment.alpha = 0.7,
+      seed          = 123,
+      show.legend   = FALSE
+    ) +
+    coord_cartesian(xlim = xlim, ylim = c(0, y_cap)) +
+    scale_y_continuous(expand = expansion(mult = c(0.01, 0.08))) +
+    labs(
+      x     = xlab,
+      y     = expression(-log[10](p[adj]) ~ "(capped)"),
+      title = title
+    ) +
+    theme_bw(base_size = 12) +
+    theme(
+      legend.position  = "bottom",
+      legend.text      = element_text(size = 9),
+      panel.grid.minor = element_blank(),
+      panel.grid.major = element_line(linewidth = 0.3, color = "grey90"),
+      axis.title       = element_text(size = 11),
+      plot.title       = element_text(size = 12, face = "bold", hjust = 0.5)
+    ) +
+    guides(color = guide_legend(
+      override.aes = list(
+        size  = rep(3, length(present)),
+        alpha = rep(1, length(present)),
+        shape = rep(16, length(present))
+      )
+    ))
+
+  if (show_lfc_lines) {
+    p <- p + geom_vline(xintercept = c(-lfc_thresh, lfc_thresh),
+                        linetype   = "dashed",
+                        linewidth  = 0.4,
+                        color      = "black")
+  }
+
+  p
+}
+
+# --- Panel A: DEL vs WT untreated ---
+pA_volcano <- plot_volcano(
+  res_ctrl_df,
+  title          = expression(bold(paste(Delta, bolditalic("yhbD"),
+                                         " vs WT — untreated"))),
+  show_lfc_lines = TRUE,
+  label_n        = 0,
+  xlim           = c(-9, 2)
+)
+
+# --- Panel B: DEL vs WT vancomycin ---
+pB_volcano <- plot_volcano(
+  res_van_df,
+  title          = expression(bold(paste(Delta, bolditalic("yhbD"),
+                                         " vs WT — vancomycin"))),
+  show_lfc_lines = TRUE,
+  label_n        = 10,
+  label_by       = "padj",
+  xlim           = c(-9, 2)
+)
+
+# --- Save individual ---
+ggsave("FigureS3_volcano_DEL_vs_WT_untreated.pdf",
+       plot  = pA_volcano,
+       width = 89, height = 100,
+       units = "mm", dpi = 300)
+ggsave("FigureS3_volcano_DEL_vs_WT_untreated.png",
+       plot  = pA_volcano,
+       width = 89, height = 100,
+       units = "mm", dpi = 300)
+
+ggsave("FigureS3_volcano_DEL_vs_WT_vancomycin.pdf",
+       plot  = pB_volcano,
+       width = 89, height = 100,
+       units = "mm", dpi = 300)
+ggsave("FigureS3_volcano_DEL_vs_WT_vancomycin.png",
+       plot  = pB_volcano,
+       width = 89, height = 100,
+       units = "mm", dpi = 300)
+
+# --- Display ---
+pA_volcano
+pB_volcano
+```
+
+
+```{r response_scatter, echo=FALSE, warning=FALSE, fig.width=6, fig.height=6}
+# ============================================================
+# FIGURE PANEL B: Interaction scatter — WT vs DEL antibiotic response
+# ============================================================
+
+n_sig <- sum(response_anno$interaction_sig, na.rm = TRUE)
+
+goi_scatter <- response_anno %>%
+  filter(gene %in% genes_of_interest)
+
+pB_scatter <- ggplot(response_anno,
+                     aes(x = WT_log2FC,
+                         y = DEL_log2FC)) +
+  # All points grey — rasterized background
+  ggrastr::rasterise(
+    geom_point(size  = 0.5,
+               alpha = 0.25,
+               color = "#BEBEBE"),
+    dpi = 300) +
+  # Identity line — equal response
+  geom_abline(slope     = 1,
+              intercept = 0,
+              linetype  = "dashed",
+              linewidth = 0.4,
+              color     = "grey40") +
+  # Zero lines
+  geom_vline(xintercept = 0,
+             linetype   = "solid",
+             linewidth  = 0.3,
+             color      = "grey50") +
+  geom_hline(yintercept = 0,
+             linetype   = "solid",
+             linewidth  = 0.3,
+             color      = "grey50") +
+  # GOI labels — always shown
+  ggrepel::geom_label_repel(
+    data          = goi_scatter,
+    aes(label     = gene),
+    size          = 3.5,
+    fontface      = "bold.italic",
+    color         = "black",
+    fill          = alpha("white", 0.8),
+    label.size    = 0,
+    label.padding = unit(0.15, "lines"),
+    max.overlaps  = Inf,
+    box.padding   = 0.7,
+    point.padding = 0.6,
+    force         = 3,
+    min.segment.length = 0,
+    segment.color = "grey40",
+    segment.alpha = 0.7,
+    seed          = 123,
+    show.legend   = FALSE
+  ) +
+  # Manual legend via dummy geom
+  geom_point(data   = data.frame(x = NA_real_, y = NA_real_),
+             aes(x  = x,
+                 y  = y,
+                 shape = "Not significant"),
+             color  = "#BEBEBE",
+             size   = 3) +
+  scale_shape_manual(
+    values = c("Not significant" = 16),
+    name   = NULL
+  ) +
+  coord_equal() +
+  labs(
+    x     = "WT log2FC (vancomycin vs control)",
+    y     = expression(paste(Delta, italic("yhbD"),
+                             " log2FC (vancomycin vs control)")),
+    title = expression(paste(Delta, italic("yhbD"),
+                                  " — differential antibiotic response"))
+  ) +
+  theme_bw(base_size = 12) +
+  theme(
+    legend.position  = "bottom",
+    legend.text      = element_text(size = 9),
+    panel.grid.minor = element_blank(),
+    panel.grid.major = element_line(linewidth = 0.3, color = "grey90"),
+    axis.title       = element_text(size = 10),
+    plot.title       = element_text(size = 10, face = "bold", hjust = 0.5)
+  )
+
+pB_scatter
+
+ggsave(
+  plot     = pB_scatter,
+  filename = "Figure_response_scatter.png",
+  width    = 150,
+  height   = 150,
+  units    = "mm",
+  dpi      = 300
+)
+
+
+```
+
+```{r figure_main_save, echo=FALSE, fig.width=10, fig.height=5}
+# ============================================================
+# MAIN FIGURE: ΔyhbD RNAseq analysis
+# ============================================================
+# Panel A: Volcano — DEL vs WT untreated
+#           Shows deletion affects only own operon
+# Panel B: Interaction scatter — WT vs DEL antibiotic response
+#           Shows identical stress response in both strains
+
+library(patchwork)
+
+# Fix panel B labels before assembly
+pB_scatter <- pB_scatter +
+  labs(
+    x     = "WT log2FC (antibiotic vs ctrl)",              # no delta on WT
+    y     = expression(paste(Delta, italic("yhbD"),
+                             " log2FC (antibiotic vs ctrl)")),
+    title = expression(bold(paste(Delta, italic("yhbD"),
+                                  " — differential antibiotic response")))
+  ) +
+  theme(
+    plot.title = element_text(size = 10, face = "bold", hjust = 0.5)
+  )
+
+fig_main <- (pA_volcano | pB_scatter) +
+  plot_layout(widths = c(0.9, 1.1)) +  # give scatter slightly more space
+  plot_annotation(tag_levels = "A") &
+  theme(
+    plot.tag    = element_text(face = "bold", size = 14),
+    plot.margin = margin(10, 15, 10, 10)
+  )
+
+fig_main
+
+# ============================================================
+# SAVE MAIN FIGURE
+# ============================================================
+# PDF: vector + raster hybrid via ggrastr — best for submission
+ggsave(
+  plot     = fig_main,
+  filename = "Figure_main_RNAseq.pdf",
+  width    = 200,
+  height   = 100,
+  units    = "mm",
+  dpi      = 300
+)
+
+# PNG: for presentations and drafts
+ggsave(
+  plot     = fig_main,
+  filename = "Figure_main_RNAseq.png",
+  width    = 200,
+  height   = 100,
+  units    = "mm",
+  dpi      = 300
+)
+```
+
+
+###Supplement
+
+```{r pca_plot, echo=FALSE, warning=FALSE, fig.width=6, fig.height=4}
+# ============================================================
+# S1: PCA PLOT
+# ============================================================
+
+pcaData    <- plotPCA(rld,
+                      intgroup   = c("condition", "cell_type", "replicate"),
+                      ntop       = 500,
+                      returnData = TRUE)
+percentVar <- round(100 * attr(pcaData, "percentVar"))
+
+pcaData <- pcaData %>%
+  mutate(
+    condition = factor(condition, levels = c("ctrl", "van"),
+                       labels = c("Control", "Vancomycin")),
+    cell_type = factor(cell_type, levels = c("wt", "ydel"),
+                       labels = c("WT", "\u0394yhbD"))
+  )
+
+pS1_pca <- ggplot(pcaData,
+                  aes(x     = PC1,
+                      y     = PC2,
+                      color = cell_type,    # ← genotype drives color
+                      shape = condition)) + # ← condition drives shape
+  geom_point(size  = 3.5,
+             alpha = 0.9) +
+  ggrepel::geom_text_repel(
+    aes(label = replicate),
+    size               = 3,
+    box.padding        = 0.4,
+    point.padding      = 0.3,
+    min.segment.length = 0.5,
+    segment.alpha      = 0.4,
+    show.legend        = FALSE
+  ) +
+  scale_color_manual(
+    values = c("WT"         = col_wt,   # teal
+               "\u0394yhbD" = col_del), # dark orange
+    name   = "Genotype"
+  ) +
+  scale_shape_manual(
+    values = c("Control"    = 17,   # triangle
+               "Vancomycin" = 16),  # circle
+    name   = "Condition"
+  ) +
+  labs(
+    x     = paste0("PC1: ", percentVar[1], "% variance"),
+    y     = paste0("PC2: ", percentVar[2], "% variance"),
+    title = "PCA — rlog transformed counts (top 500 variable genes)"
+  ) +
+  theme_bw(base_size = 12) +
+  theme(
+    legend.position  = "right",
+    legend.text      = element_text(size = 9),
+    panel.grid.minor = element_blank(),
+    panel.grid.major = element_line(linewidth = 0.3, color = "grey90"),
+    axis.title       = element_text(size = 11),
+    plot.title       = element_text(size = 11, face = "bold", hjust = 0.5)
+  )
+
+pS1_pca
+```
+
+```{r sample_distance, echo=FALSE, warning=FALSE, fig.width=8, fig.height=8}
+# ============================================================
+# S1: SAMPLE DISTANCE HEATMAP — ComplexHeatmap
+# ============================================================
+
+library(ComplexHeatmap)
+library(circlize)
+
+# Compute sample distances
+sampleDists      <- dist(t(assay(rld)))
+sampleDistMatrix <- as.matrix(sampleDists)
+
+# Clean row/col names
+rownames(sampleDistMatrix) <- paste(rld$cell_type, rld$condition, rld$replicate, sep = "_")
+colnames(sampleDistMatrix) <- rownames(sampleDistMatrix)
+
+# Define desired order
+sample_order <- c(
+  "wt_ctrl_r1",   "wt_ctrl_r2",   "wt_ctrl_r3",
+  "wt_van_r1",    "wt_van_r2",    "wt_van_r3",
+  "ydel_ctrl_r1", "ydel_ctrl_r2", "ydel_ctrl_r3",
+  "ydel_van_r1",  "ydel_van_r2",  "ydel_van_r3"
+)
+
+sampleDistMatrix <- sampleDistMatrix[sample_order, sample_order]
+
+# Annotation vectors
+genotype_vec  <- factor(sub("(wt|ydel)_.*", "\\1", sample_order),
+                        levels = c("wt", "ydel"),
+                        labels = c("WT", "\u0394yhbD"))
+condition_vec <- factor(sub(".*_(ctrl|van)_.*", "\\1", sample_order),
+                        levels = c("ctrl", "van"),
+                        labels = c("Control", "Vancomycin"))
+
+# Updated annotation colors — global palette
+anno_col <- list(
+  Genotype  = c("WT"         = col_wt,
+                "\u0394yhbD" = col_del),
+  Condition = c("Control"    = "grey70",
+                "Vancomycin" = "grey20")
+)
+
+# Top annotation
+col_anno <- HeatmapAnnotation(
+  Genotype  = genotype_vec,
+  Condition = condition_vec,
+  col       = anno_col,
+  gap       = unit(1, "mm"),
+  height    = unit(8, "mm"),
+  show_annotation_name = FALSE,
+  annotation_legend_param = list(
+    Genotype  = list(
+      title     = "Genotype",
+      labels    = c("WT", "\u0394yhbD"),
+      labels_gp = gpar(fontface = c("plain", "italic"))  # ← italic ΔyhbD
+    ),
+    Condition = list(title = "Condition")
+  )
+)
+
+# Bottom annotation — sample names as rotated text
+bot_anno <- HeatmapAnnotation(
+  Samples = anno_text(
+    sample_order,
+    rot      = 45,
+    gp       = gpar(fontsize = 8),
+    location = 1,
+    just     = "right"
+  )
+)
+
+# Row annotation
+row_anno <- rowAnnotation(
+  Genotype  = genotype_vec,
+  Condition = condition_vec,
+  col       = anno_col,
+  gap       = unit(1, "mm"),
+  show_legend          = FALSE,
+  show_annotation_name = FALSE
+)
+
+# Color scale: firebrick (close) → light pink → white (distant)
+col_fun <- colorRamp2(
+  c(0, 45, 91.8),
+  c("firebrick", "#f5d0d0", "white")
+)
+
+pS1_dist <- Heatmap(
+  sampleDistMatrix,
+  name                  = "Distance",
+  col                   = col_fun,
+  cluster_rows          = FALSE,
+  cluster_columns       = FALSE,
+  top_annotation        = col_anno,
+  bottom_annotation     = bot_anno,
+  left_annotation       = row_anno,
+  row_names_side        = "right",
+  show_column_names     = FALSE,
+  row_names_gp          = gpar(fontsize = 8),
+  row_names_max_width   = unit(40, "mm"),
+  column_title          = "Sample distances — rlog transformed counts",
+  column_title_gp       = gpar(fontsize = 11, fontface = "bold"),
+  heatmap_legend_param  = list(
+    title         = "Distance",
+    legend_height = unit(60, "mm"),
+    grid_width    = unit(4,  "mm")
+  )
+)
+
+# Draw and save
+pdf("FigureS1_sample_distance.pdf", width = 8, height = 8)
+draw(pS1_dist,
+     merge_legend           = TRUE,
+     heatmap_legend_side    = "right",
+     annotation_legend_side = "right",
+     padding                = unit(c(5, 5, 5, 5), "mm"))
+dev.off()
+
+# PNG version
+png("FigureS1_sample_distance.png", width = 8, height = 8,
+    units = "in", res = 300)
+draw(pS1_dist,
+     merge_legend           = TRUE,
+     heatmap_legend_side    = "right",
+     annotation_legend_side = "right",
+     padding                = unit(c(5, 5, 5, 5), "mm"))
+dev.off()
+
+# Draw for display in Rmarkdown
+draw(pS1_dist,
+     merge_legend           = TRUE,
+     heatmap_legend_side    = "right",
+     annotation_legend_side = "right",
+     padding                = unit(c(5, 5, 5, 5), "mm"))
+```
+
+```{r goi_heatmap, echo=FALSE, warning=FALSE, fig.width=7, fig.height=8}
+# ============================================================
+# S2: GOI HEATMAP — vancomycin response across functional groups
+# ============================================================
+
+library(ComplexHeatmap)
+library(circlize)
+
+gene_groups <- list(
+  "YhbD operon" = c("yhbD", "yhbE", "yhbF"),
+  "LiaRS"       = c("liaI", "liaH", "liaR", "liaS"),
+  "CssRS"       = c("htrA", "htrB", "yuzO"),
+  "Spx/SigM"    = c("spxA", "sigM"),
+  "SigB"        = c("sigB"),
+  "Biofilm"     = c("tasA")
+)
+
+# All GOI in order
+all_goi <- unlist(gene_groups)
+
+# Extract rlog matrix for GOI
+mat <- assay(rld)[all_goi, ]
+
+# Z-score per gene (row)
+mat_z <- t(scale(t(mat)))
+
+# Column order: WT ctrl → WT van → DEL ctrl → DEL van
+col_order <- c(
+  "wt_ctrl_r1",   "wt_ctrl_r2",   "wt_ctrl_r3",
+  "wt_van_r1",    "wt_van_r2",    "wt_van_r3",
+  "ydel_ctrl_r1", "ydel_ctrl_r2", "ydel_ctrl_r3",
+  "ydel_van_r1",  "ydel_van_r2",  "ydel_van_r3"
+)
+
+colnames(mat_z) <- paste(rld$cell_type, rld$condition, rld$replicate, sep = "_")
+mat_z <- mat_z[, col_order]
+
+# Row split by functional group
+row_split <- factor(
+  rep(names(gene_groups), lengths(gene_groups)),
+  levels = names(gene_groups)
+)
+
+# Column annotation vectors
+genotype_vec  <- factor(sub("(wt|ydel)_.*", "\\1", col_order),
+                        levels = c("wt", "ydel"),
+                        labels = c("WT", "\u0394yhbD"))
+condition_vec <- factor(sub(".*_(ctrl|van)_.*", "\\1", col_order),
+                        levels = c("ctrl", "van"),
+                        labels = c("Control", "Vancomycin"))
+
+# Updated annotation colors — global palette
+col_anno <- HeatmapAnnotation(
+  Genotype  = genotype_vec,
+  Condition = condition_vec,
+  col       = list(
+    Genotype  = c("WT"         = col_wt,
+                  "\u0394yhbD" = col_del),
+    Condition = c("Control"    = "grey70",
+                  "Vancomycin" = "grey20")
+  ),
+  gap                  = unit(1, "mm"),
+  height               = unit(8, "mm"),
+  show_annotation_name = FALSE,
+  annotation_legend_param = list(
+    Genotype  = list(
+      title     = "Genotype",
+      labels    = c("WT", "\u0394yhbD"),
+      labels_gp = gpar(fontface = c("plain", "italic"))
+    ),
+    Condition = list(title = "Condition")
+  )
+)
+
+# Color scale: blue → white → firebrick
+col_fun <- colorRamp2(
+  c(-2, 0, 2),
+  c("#2166AC", "white", "firebrick")
+)
+
+pS2_heatmap <- Heatmap(
+  mat_z,
+  name                  = "Z-score",
+  col                   = col_fun,
+  cluster_rows          = FALSE,
+  cluster_columns       = FALSE,
+  row_split             = row_split,
+  row_gap               = unit(3, "mm"),
+  top_annotation        = col_anno,
+  show_column_names     = FALSE,
+  row_names_side        = "right",
+  row_names_gp          = gpar(fontsize = 9, fontface = "italic"),
+  row_title_gp          = gpar(fontsize = 9, fontface = "bold"),
+  row_title_rot         = 0,
+  heatmap_legend_param  = list(
+    title         = "Z-score",
+    legend_height = unit(40, "mm"),
+    grid_width    = unit(4,  "mm")
+  ),
+  column_title          = "Vancomycin response — genes of interest",
+  column_title_gp       = gpar(fontsize = 11, fontface = "bold")
+)
+
+# Save PDF
+pdf("FigureS2_GOI_heatmap.pdf", width = 7, height = 8)
+draw(pS2_heatmap,
+     merge_legend           = TRUE,
+     heatmap_legend_side    = "right",
+     annotation_legend_side = "right",
+     padding                = unit(c(5, 5, 5, 5), "mm"))
+dev.off()
+
+# Save PNG
+png("FigureS2_GOI_heatmap.png", width = 7, height = 8,
+    units = "in", res = 300)
+draw(pS2_heatmap,
+     merge_legend           = TRUE,
+     heatmap_legend_side    = "right",
+     annotation_legend_side = "right",
+     padding                = unit(c(5, 5, 5, 5), "mm"))
+dev.off()
+
+# Draw for Rmarkdown display
+draw(pS2_heatmap,
+     merge_legend           = TRUE,
+     heatmap_legend_side    = "right",
+     annotation_legend_side = "right",
+     padding                = unit(c(5, 5, 5, 5), "mm"))
+```
+
+
+```{r s2_volcanos, echo=FALSE, warning=FALSE, fig.width=12, fig.height=6}
+# ============================================================
+# S2: VOLCANO PLOTS — vancomycin response WT and DEL
+# ============================================================
+
+plot_volcano <- function(res_df, title = NULL,
+                         p_cut          = padj_thresh,
+                         label_n        = 0,
+                         label_by       = c("padj", "absLFC"),
+                         y_cap          = 10,
+                         xlim           = NULL,
+                         xlab           = "Shrunk log2FC",
+                         show_lfc_lines = TRUE) {
+
+  label_by <- match.arg(label_by)
+
+  df <- res_df %>%
+    rownames_to_column("gene") %>%
+    mutate(
+      padj_plot    = ifelse(is.na(padj), NA, pmax(padj, 1e-300)),
+      neglog10padj = -log10(padj_plot),
+      capped       = !is.na(neglog10padj) & is.finite(neglog10padj) & neglog10padj > y_cap,
+      y_plot       = ifelse(is.na(neglog10padj) | !is.finite(neglog10padj),
+                            NA, pmin(neglog10padj, y_cap)),
+      abs_shrink   = abs(shrink)
+    )
+
+  lab_df <- if (label_n > 0) {
+    sig_df <- df %>% filter(!is.na(padj) & padj < p_cut)
+    top_up   <- sig_df %>% filter(direction == "up") %>%
+      arrange(padj) %>% head(label_n)
+    top_down <- sig_df %>% filter(direction == "down") %>%
+      arrange(padj) %>% head(label_n)
+    bind_rows(top_up, top_down)
+  } else {
+    df[0, ]
+  }
+
+  label_df <- bind_rows(lab_df) %>%
+    distinct(gene, .keep_all = TRUE) %>%
+    mutate(is_goi = gene %in% genes_of_interest)
+
+  n_up   <- sum(df$direction == "up",   na.rm = TRUE)
+  n_down <- sum(df$direction == "down", na.rm = TRUE)
+
+  present <- c(
+    if (n_up   > 0) "up",
+    if (n_down > 0) "down",
+    "not"
+  )
+
+  color_values <- c(up   = col_up,
+                    down = col_down,
+                    not  = col_not)
+
+  color_labels <- c(
+    up   = paste0("Up (n = ",   n_up,   ")"),
+    down = paste0("Down (n = ", n_down, ")"),
+    not  = "n.s."
+  )
+
+  p <- ggplot(df, aes(x = shrink, y = y_plot, color = direction)) +
+    ggrastr::rasterise(
+      geom_point(data        = ~ filter(., direction == "not" & !capped),
+                 size        = 0.5,
+                 alpha       = 0.25,
+                 show.legend = TRUE),
+      dpi = 300) +
+    geom_point(data  = ~ filter(., direction != "not" & !capped),
+               size  = 1.8,
+               alpha = 0.9) +
+    geom_point(data        = ~ filter(., capped),
+               shape       = 17,
+               size        = 2.0,
+               show.legend = FALSE) +
+    scale_color_manual(
+      values = color_values[present],
+      labels = color_labels[present],
+      breaks = present,
+      name   = NULL
+    ) +
+    geom_vline(xintercept = 0,
+               linetype   = "solid",
+               linewidth  = 0.3,
+               color      = "grey50") +
+    geom_hline(yintercept = -log10(p_cut),
+               linetype   = "dashed",
+               linewidth  = 0.4,
+               color      = "black") +
+    ggrepel::geom_text_repel(
+      data     = label_df %>% filter(!is_goi),
+      aes(x     = shrink,
+          y     = y_plot,
+          label = gene),
+      size               = 2.5,
+      fontface           = "italic",
+      color              = "grey30",
+      max.overlaps       = Inf,
+      box.padding        = 0.4,
+      point.padding      = 0.3,
+      force              = 2,
+      force_pull         = 0.2,
+      min.segment.length = 0,
+      segment.alpha      = 0.4,
+      seed               = 123,
+      show.legend        = FALSE
+    ) +
+    ggrepel::geom_label_repel(
+      data          = label_df %>% filter(is_goi),
+      aes(x         = shrink,
+          y         = y_plot,
+          label     = gene),
+      size          = 3.5,
+      fontface      = "bold.italic",
+      color         = "black",
+      fill          = alpha("white", 0.8),
+      label.size    = 0,
+      label.padding = unit(0.15, "lines"),
+      max.overlaps  = Inf,
+      box.padding   = 0.7,
+      point.padding = 0.6,
+      force         = 3,
+      min.segment.length = 0,
+      segment.color = "grey40",
+      segment.alpha = 0.7,
+      seed          = 123,
+      show.legend   = FALSE
+    ) +
+    coord_cartesian(xlim = xlim, ylim = c(0, y_cap)) +
+    scale_y_continuous(expand = expansion(mult = c(0.01, 0.08))) +
+    labs(
+      x     = xlab,
+      y     = expression(-log[10](p[adj]) ~ "(capped)"),
+      title = title
+    ) +
+    theme_bw(base_size = 12) +
+    theme(
+      legend.position  = "bottom",
+      legend.text      = element_text(size = 9),
+      panel.grid.minor = element_blank(),
+      panel.grid.major = element_line(linewidth = 0.3, color = "grey90"),
+      axis.title       = element_text(size = 11),
+      plot.title       = element_text(size = 12, face = "bold", hjust = 0.5)
+    ) +
+    guides(color = guide_legend(
+      override.aes = list(
+        size  = rep(3, length(present)),
+        alpha = rep(1, length(present)),
+        shape = rep(16, length(present))
+      )
+    ))
+
+  if (show_lfc_lines) {
+    p <- p + geom_vline(xintercept = c(-lfc_thresh, lfc_thresh),
+                        linetype   = "dashed",
+                        linewidth  = 0.4,
+                        color      = "black")
+  }
+
+  p
+}
+
+# --- S2: WT vancomycin response ---
+pS2_volcano_wt <- plot_volcano(
+  res_wt_df,
+  title          = expression(bold("WT — vancomycin vs control")),
+  show_lfc_lines = TRUE,
+  label_n        = 0,
+  label_by       = "padj",
+  xlab           = "Shrunk log2FC (vancomycin vs control)"
+)
+
+# --- S2: DEL vancomycin response ---
+pS2_volcano_del <- plot_volcano(
+  res_ydel_df,
+  title          = expression(bold(paste(Delta, bolditalic("yhbD"),
+                                         " — vancomycin vs control"))),
+  show_lfc_lines = TRUE,
+  label_n        = 0,
+  label_by       = "padj",
+  xlab           = "Shrunk log2FC (vancomycin vs control)"
+)
+
+# --- Save individual plots ---
+ggsave("FigureS2_volcano_WT.pdf",
+       plot  = pS2_volcano_wt,
+       width = 89, height = 100,
+       units = "mm", dpi = 300)
+
+ggsave("FigureS2_volcano_WT.png",
+       plot  = pS2_volcano_wt,
+       width = 89, height = 100,
+       units = "mm", dpi = 300)
+
+ggsave("FigureS2_volcano_DEL.pdf",
+       plot  = pS2_volcano_del,
+       width = 89, height = 100,
+       units = "mm", dpi = 300)
+
+ggsave("FigureS2_volcano_DEL.png",
+       plot  = pS2_volcano_del,
+       width = 89, height = 100,
+       units = "mm", dpi = 300)
+
+# --- Assembly + save ---
+fig_s2_volcanos <- (pS2_volcano_wt | pS2_volcano_del) +
+  plot_annotation(tag_levels = "A") &
+  theme(
+    plot.tag    = element_text(face = "bold", size = 14),
+    plot.margin = margin(10, 10, 10, 10)
+  )
+
+ggsave("FigureS2_volcanos_combined.pdf",
+       plot  = fig_s2_volcanos,
+       width = 180, height = 100,
+       units = "mm", dpi = 300)
+
+ggsave("FigureS2_volcanos_combined.png",
+       plot  = fig_s2_volcanos,
+       width = 180, height = 100,
+       units = "mm", dpi = 300)
+
+# --- Display in Rmarkdown ---
+fig_s2_volcanos
+```
+
+```{r plotcounts_main, echo=FALSE, warning=FALSE, fig.width=10, fig.height=10}
+# ============================================================
+# FIGURE: Normalized counts for genes of interest
+# ============================================================
+
+library(patchwork)
+
+plot_counts_gg <- function(dds, gene) {
+  d <- plotCounts(dds, gene = gene,
+                  intgroup   = c("cell_type", "condition", "replicate"),
+                  returnData = TRUE) %>%
+    mutate(
+      condition = factor(condition, levels = c("ctrl", "van")),
+      cell_type = factor(cell_type, levels = c("wt", "ydel"))
+    )
+
+  ggplot(d, aes(x     = condition,
+                y     = count,
+                color = cell_type,
+                shape = replicate)) +
+    stat_summary(fun      = mean,
+                 geom     = "line",
+                 aes(group = cell_type),
+                 linewidth = 0.7,
+                 alpha     = 0.5,
+                 position  = position_dodge(width = 0.3)) +
+    geom_point(size     = 3,
+               alpha    = 0.9,
+               position = position_dodge(width = 0.3)) +
+    scale_color_manual(
+      values = c(wt   = col_wt,
+                 ydel = col_del),
+      labels = c(wt   = "WT",
+                 ydel = expression(italic("\u0394yhbD")))
+    ) +
+    scale_shape_manual(
+      values = c("r1" = 16, "r2" = 17, "r3" = 15),
+      labels = c("r1" = "1",
+                 "r2" = "2",
+                 "r3" = "3")
+    ) +
+    scale_x_discrete(labels = c(ctrl = "Control", van = "Vancomycin")) +
+    scale_y_continuous(
+      trans  = "log1p",
+      breaks = c(0, 10, 100, 1000, 10000),
+      labels = c("0", "10", "100", "1000", "10000"),
+      expand = expansion(mult = c(0.05, 0.15))
+    ) +
+    labs(
+      title = bquote(bold(italic(.(gene)))),
+      x     = NULL,
+      y     = "Normalized counts (log scale)",
+      color = "Genotype",
+      shape = "Replicate"
+    ) +
+    theme_bw(base_size = 12) +
+    theme(
+      panel.grid.minor   = element_blank(),
+      panel.grid.major.x = element_blank(),
+      legend.position    = "bottom",
+      legend.box         = "vertical",
+      legend.spacing.y   = unit(2, "mm"),
+      plot.title         = element_text(hjust = 0.5)
+    )
+}
+
+# --- Build individual plots ---
+count_plots <- lapply(genes_of_interest, plot_counts_gg, dds = dds)
+names(count_plots) <- genes_of_interest
+
+# --- Save individual plots with legend ---
+for (gene in genes_of_interest) {
+  ggsave(
+    filename = paste0("Counts_", gene, ".pdf"),
+    plot     = count_plots[[gene]],
+    width    = 89, height = 100,
+    units    = "mm", dpi = 300
+  )
+  ggsave(
+    filename = paste0("Counts_", gene, ".png"),
+    plot     = count_plots[[gene]],
+    width    = 89, height = 100,
+    units    = "mm", dpi = 300
+  )
+}
+
+# --- Combined figure — legend collected ---
+fig_counts <- wrap_plots(count_plots, ncol = 2) +
+  guide_area() +
+  plot_layout(ncol   = 2,
+              guides = "collect") +
+  plot_annotation(
+    tag_levels = "A",
+    caption    = paste0("Normalized counts from DESeq2. Points show individual replicates ",
+                        "(shape), line connects group means.")
+  ) &
+  theme(plot.tag         = element_text(face = "bold", size = 14),
+        legend.position  = "bottom",
+        legend.box       = "vertical",
+        legend.spacing.y = unit(2, "mm"))
+
+# --- Save combined ---
+ggsave("Counts_combined.pdf",
+       plot  = fig_counts,
+       width = 180, height = 180,
+       units = "mm", dpi = 300)
+
+ggsave("Counts_combined.png",
+       plot  = fig_counts,
+       width = 180, height = 180,
+       units = "mm", dpi = 300)
+
+# --- Display in Rmarkdown ---
+fig_counts
+```
+
+```{r s2_assembly, echo=FALSE, warning=FALSE, fig.width=12, fig.height=14}
+# ============================================================
+# S2: VANCOMYCIN RESPONSE
+# ============================================================
+# A: Volcano WT van vs ctrl
+# B: Volcano DEL van vs ctrl
+# C: GOI heatmap across all 4 conditions
+
+library(patchwork)
+library(ComplexHeatmap)
+
+# --- Assembly A + B ---
+AB <- (pS2_volcano_wt | pS2_volcano_del) +
+  plot_annotation(tag_levels = "A") &
+  theme(
+    plot.tag    = element_text(face = "bold", size = 14),
+    plot.margin = margin(10, 10, 10, 10)
+  )
+
+# --- Draw heatmap as grob for patchwork ---
+C_grob <- grid::grid.grabExpr(
+  draw(pS2_heatmap,
+       merge_legend           = TRUE,
+       heatmap_legend_side    = "right",
+       annotation_legend_side = "right",
+       padding                = unit(c(5, 5, 5, 5), "mm")),
+  wrap.grobs = TRUE
+)
+
+C_panel <- wrap_elements(full = C_grob)
+
+# --- Full assembly ---
+fig_s2 <- AB / C_panel +
+  plot_layout(heights = c(1, 1.5)) +
+  plot_annotation(tag_levels = "A")
+
+fig_s2
+```
+
+```{r s2_save, echo=FALSE}
+ggsave(
+  plot     = fig_s2,
+  filename = "FigureS2_vancomycin_response.pdf",
+  width    = 190,
+  height   = 260,
+  units    = "mm",
+  dpi      = 300
+)
+
+ggsave(
+  plot     = fig_s2,
+  filename = "FigureS2_vancomycin_response.png",
+  width    = 190,
+  height   = 260,
+  units    = "mm",
+  dpi      = 300
+)
+```
